@@ -157,9 +157,11 @@
       ["采样格式", (f.sample_rate || "?") + " Hz · " + (f.bits_per_sample || "?") + " bit · " + (f.channels || "?") + " 声道"],
       ["时长", fmtDuration(job.duration_seconds)],
       ["data 采样", fmtBytes(job.data_size)],
-      ["备注块", job.notes_chunk_count + " 个（" + notes.map((c) => escapeHtml(c.id)).join("、") + "）"],
+      ["备注块", job.notes_chunk_count + " 个" + (notes.length && !job.chunks_truncated ? "（" + notes.map((c) => escapeHtml(c.id)).join("、") + "）" : "")],
     ].map(([k, v]) => '<div class="meta-item"><span class="k">' + k + '</span><span class="v">' + v + "</span></div>").join("") +
-      '<div class="meta-item" style="grid-column:1/-1"><span class="k">块清单（按原档顺序）</span><div class="chip-row">' + chips + "</div></div>";
+      '<div class="meta-item" style="grid-column:1/-1"><span class="k">块清单（按原档顺序' +
+      (job.chunks_truncated ? "，仅展示前 " + (job.chunks || []).length + " 条，共 " + job.chunk_count + " 条" : "") +
+      '）</span><div class="chip-row">' + chips + "</div></div>";
 
     const pUrl = "/api/jobs/" + job.job_id + "/download/preview";
     const aUrl = "/api/jobs/" + job.job_id + "/download/archive";
@@ -300,54 +302,131 @@
   });
 
   // ------------------------------------------------------------ 样例一键载入
-  document.querySelectorAll("[data-load-sample]").forEach((btn) => {
+  function setInputFile(input, file) {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  async function fetchAsFile(url) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(url + " HTTP " + resp.status);
+    const blob = await resp.blob();
+    const name = decodeURIComponent(url.split("/").pop());
+    return new File([blob], name, {
+      type: blob.type || (/\.wav$/i.test(name) ? "audio/wav" : "application/octet-stream"),
+    });
+  }
+
+  function bindSampleButton(btn, restoreLabel) {
+    const url = btn.dataset.loadSample || btn.dataset.loadPreview;
+    const targetId = btn.dataset.target;
+    const switchTo = btn.dataset.switch;
+    const archiveUrl = btn.dataset.loadArchive;
     btn.addEventListener("click", async () => {
-      const url = btn.dataset.loadSample;
-      const targetId = btn.dataset.target;
-      const switchTo = btn.dataset.switch;
       try {
         btn.disabled = true;
         btn.textContent = "载入中…";
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        const blob = await resp.blob();
-        const name = decodeURIComponent(url.split("/").pop());
-        const file = new File([blob], name, { type: blob.type || "audio/wav" });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        const input = $(targetId);
-        input.files = dt.files;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
+        if (archiveUrl) {
+          setInputFile($(targetId || "previewInput"), await fetchAsFile(url));
+          setInputFile($("archiveInput"), await fetchAsFile(archiveUrl));
+        } else if (targetId) {
+          setInputFile($(targetId), await fetchAsFile(url));
+        }
         if (switchTo) switchTab(switchTo);
       } catch (err) {
         alert("样例载入失败：" + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = btn.textContent.replace("载入中…", "载入到拆分");
+        btn.textContent = restoreLabel || btn.dataset.label || "载入";
       }
     });
+  }
+
+  document.querySelectorAll("[data-load-sample]").forEach((btn) => {
+    btn.dataset.label = btn.textContent;
+    bindSampleButton(btn);
   });
 
+  // 场记密集大样例：按 /api/samples 清单动态展示（文件由本机脚本生成）。
+  async function renderDenseSamples() {
+    let names = [];
+    try {
+      const resp = await fetch("/api/samples");
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      names = ((await resp.json()).samples || []).map((s) => s.name);
+    } catch (_) {
+      return;
+    }
+    const prefix = "dense-notes-300k-128m";
+    if (!names.includes(prefix + ".wav")) return;
+    const grid = $("sampleGrid");
+    const tip = $("denseSamplesTip");
+    if (!grid) return;
+    const pick = (suffix) => names.includes(prefix + suffix) && "/samples/" + prefix + suffix;
+    const preview = pick(".preview.wav");
+    const archive = pick(".archive.rarc");
+    const mismatch = pick(".preview-mismatch.wav");
+    const truncArc = pick(".archive-truncated.rarc");
+    const tampered = pick(".archive-tampered.rarc");
+    const cards = [];
+    if (preview && archive) {
+      cards.push(
+        '<div class="sample-card"><div class="sample-head"><span class="sample-tag tag-pair">大型演练</span><strong>' +
+        prefix + '.preview.wav + .archive.rarc</strong></div>' +
+        "<p>30 万条短场记 + 128 MiB 采样经本服务拆分得到的真实成品对（留档不含采样）。可直接在网页还原，验证逐字节一致且服务内存受控。</p>" +
+        '<div class="sample-actions"><a class="btn btn-small" href="' + preview + '" download>下载试听件</a>' +
+        '<a class="btn btn-small" href="' + archive + '" download>下载留档件</a>' +
+        '<button type="button" class="btn btn-small btn-ghost" data-load-preview="' + preview +
+        '" data-load-archive="' + archive + '" data-target="previewInput" data-switch="restore">一键载入还原</button></div></div>'
+      );
+    }
+    if (mismatch && archive) {
+      cards.push(
+        '<div class="sample-card"><div class="sample-head"><span class="sample-tag tag-bad">配错试听件</span><strong>' +
+        prefix + '.preview-mismatch.wav</strong></div>' +
+        "<p>与正确试听件<strong>等长</strong>但采样内容不同。与正确留档一起提交会得到 <code>PREVIEW_DATA_MISMATCH</code> 的中文原因，且当次没有成品。</p>" +
+        '<div class="sample-actions"><a class="btn btn-small" href="' + mismatch + '" download>下载配错试听件</a>' +
+        '<button type="button" class="btn btn-small btn-ghost" data-load-preview="' + mismatch +
+        '" data-load-archive="' + archive + '" data-target="previewInput" data-switch="restore">载入“配错”演练</button></div></div>'
+      );
+    }
+    if (truncArc) {
+      cards.push(
+        '<div class="sample-card"><div class="sample-head"><span class="sample-tag tag-bad">留档末条截断</span><strong>' +
+        prefix + '.archive-truncated.rarc</strong></div>' +
+        "<p>留档<strong>末条场记记录</strong>被截断（块头仍在、内容不足）。即使试听件也配错，网页仍先说明“留档文件损坏”，错误码 <code>ARCHIVE_RECORD_BOUNDS</code>。</p>" +
+        '<div class="sample-actions"><a class="btn btn-small" href="' + truncArc + '" download>下载截断留档</a>' +
+        (mismatch || preview
+          ? '<button type="button" class="btn btn-small btn-ghost" data-load-preview="' +
+            (mismatch || preview) + '" data-load-archive="' + truncArc +
+            '" data-target="previewInput" data-switch="restore">载入损坏+配错演练</button>'
+          : "") + "</div></div>"
+      );
+    }
+    if (tampered && (preview || mismatch)) {
+      cards.push(
+        '<div class="sample-card"><div class="sample-head"><span class="sample-tag tag-bad">记录区校验失败</span><strong>' +
+        prefix + '.archive-tampered.rarc</strong></div>' +
+        "<p>留档记录区被改动一个字节，记录区 SHA-256 校验失败（<code>ARCHIVE_RECORD_HASH</code>）。提示同样优先于试听件配错。</p>" +
+        '<div class="sample-actions"><a class="btn btn-small" href="' + tampered + '" download>下载被改留档</a>' +
+        '<button type="button" class="btn btn-small btn-ghost" data-load-preview="' + (preview || mismatch) +
+        '" data-load-archive="' + tampered + '" data-target="previewInput" data-switch="restore">载入“记录区损坏”演练</button></div></div>'
+      );
+    }
+    grid.insertAdjacentHTML("beforeend", cards.join(""));
+    grid.querySelectorAll("[data-load-preview]").forEach((btn) => bindSampleButton(btn, "载入还原"));
+    if (tip) tip.hidden = true;
+  }
+  renderDenseSamples();
+
   $("loadPairBtn").addEventListener("click", async () => {
-    const pairs = [
-      ["/samples/field-notes-ok.preview.wav", "previewInput"],
-      ["/samples/field-notes-ok.archive.rarc", "archiveInput"],
-    ];
     try {
       $("loadPairBtn").disabled = true;
       $("loadPairBtn").textContent = "载入中…";
-      for (const [url, inputId] of pairs) {
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(url + " HTTP " + resp.status);
-        const blob = await resp.blob();
-        const name = decodeURIComponent(url.split("/").pop());
-        const file = new File([blob], name, { type: blob.type || "application/octet-stream" });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        const input = $(inputId);
-        input.files = dt.files;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      setInputFile(previewInput, await fetchAsFile("/samples/field-notes-ok.preview.wav"));
+      setInputFile(archiveInput, await fetchAsFile("/samples/field-notes-ok.archive.rarc"));
       switchTab("restore");
     } catch (err) {
       alert("样例对载入失败：" + err.message);

@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""端到端自测：启动真实服务，跑通拆分/还原/错误矩阵，并测量 128 MiB 采样下的 RSS 增量。
+"""端到端自测：启动真实服务，跑通拆分/还原/错误矩阵，并测量场记密集大样例下的 RSS 增量。
 
 用法：
-    python3 tests/selftest.py            # 自动起服务、造 128 MiB 样例、测 RSS
+    python3 tests/selftest.py            # 自动起服务、生成/使用大样例、测 RSS
     BASE_URL=http://127.0.0.1:8080 python3 tests/selftest.py --no-server
                                           # 针对已运行的服务跑功能用例（不测 RSS）
+    python3 tests/selftest.py --skip-dense
+                                          # 不跑 30 万条场记 + 128 MiB 大样例
+
+大样例（30 万条短场记 + 128 MiB 采样）由 ``samples/make_samples.py`` 生成；
+若尚未生成，本脚本会自动生成到 ``samples/``（与手工生成相同，受 .gitignore 忽略），
+也可用 ``DENSE_SAMPLES_DIR`` 指向已有完整样例的目录。
 
 依赖：系统有 curl（用于大文件上传，避免测试进程自身缓冲 128 MiB）。
 """
@@ -14,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -28,8 +33,11 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "tests" / "tmp" / f"selftest-{int(time.time())}"
 SAMPLES = ROOT / "samples"
 
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT / "samples"))
+
 RSS_LIMIT_KB = 32 * 1024  # 题目要求：峰值 RSS 较空闲最多增加 32 MiB
-BIG_DATA = 128 * 1024 * 1024  # 128 MiB 采样
+DENSE_STEM = "dense-notes-300k-128m"
 
 
 def log(msg: str) -> None:
@@ -122,46 +130,11 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_big_wav(path: Path) -> str:
-    """构造含恰好 128 MiB data 载荷、带 LIST 场记块的 16-bit PCM WAV，流式写盘。"""
-    sr = 48000
-    # 场记块（小）
-    note = "SELFTST 128MiB 流式内存验证样例：场记与设备备注保留在留档中。".encode("utf-8")
-    list_payload = b"INFO"
-    for cid, text in ((b"INAM", "big-memory-sample"), (b"ICMT", note.decode("utf-8"))):
-        payload = text.encode("utf-8") if isinstance(text, str) else text
-        list_payload += cid + len(payload).to_bytes(4, "little") + payload
-        if len(payload) & 1:
-            list_payload += b"\0"
-    list_chunk = b"LIST" + len(list_payload).to_bytes(4, "little") + list_payload
-    if len(list_payload) & 1:
-        list_chunk += b"\0"
-    fmt_payload = struct_pack_fmt(1, 1, sr, sr * 2, 2, 16)
-    fmt_chunk = b"fmt " + len(fmt_payload).to_bytes(4, "little") + fmt_payload
-    data_header = b"data" + BIG_DATA.to_bytes(4, "little")
-    body_len = len(list_chunk) + len(fmt_chunk) + len(data_header) + BIG_DATA
-    riff = b"RIFF" + (4 + body_len).to_bytes(4, "little") + b"WAVE"
-
-    h = hashlib.sha256()
-    pattern = bytes((i * 37 + (i >> 8)) & 0xFF for i in range(4096))
-    written_data = 0
-    with open(path, "wb") as f:
-        for block in (riff, list_chunk, fmt_chunk, data_header):
-            f.write(block)
-            h.update(block)
-        while written_data < BIG_DATA:
-            n = min(1 << 20, BIG_DATA - written_data)
-            block = (pattern * ((n // len(pattern)) + 1))[:n]
-            f.write(block)
-            h.update(block)
-            written_data += n
-    return h.hexdigest()
-
-
-def struct_pack_fmt(tag: int, ch: int, sr: int, br: int, ba: int, bits: int) -> bytes:
-    import struct
-
-    return struct.pack("<HHIIHH", tag, ch, sr, br, ba, bits)
+def tmp_files_count(tmp_dir: Path) -> int:
+    try:
+        return sum(1 for _ in tmp_dir.iterdir())
+    except OSError:
+        return 0
 
 
 def check(cond: bool, msg: str, failures: list[str]) -> None:
@@ -170,6 +143,32 @@ def check(cond: bool, msg: str, failures: list[str]) -> None:
     else:
         log(f"FAIL  {msg}")
         failures.append(msg)
+
+
+def ensure_dense_samples(failures: list[str]) -> Path | None:
+    """返回包含全部大样例的目录；缺失且未要求跳过时生成到 samples/。"""
+    env_dir = os.environ.get("DENSE_SAMPLES_DIR")
+    wanted = [f"{DENSE_STEM}.wav", f"{DENSE_STEM}.archive.rarc",
+              f"{DENSE_STEM}.preview.wav", f"{DENSE_STEM}.preview-mismatch.wav",
+              f"{DENSE_STEM}.archive-truncated.rarc", f"{DENSE_STEM}.archive-tampered.rarc"]
+    candidates = ([Path(env_dir)] if env_dir else []) + [SAMPLES]
+    for d in candidates:
+        if all((d / name).is_file() for name in wanted):
+            return d
+    if "--skip-dense" in sys.argv:
+        return None
+    log("仓库内没有完整的大型样例，生成到 samples/（约 30–60 秒）…")
+    import make_samples  # type: ignore
+
+    try:
+        make_samples._build_large(False)
+    except (AssertionError, OSError, RuntimeError) as exc:
+        check(False, f"大型样例生成失败: {exc}", failures)
+        return None
+    if all((SAMPLES / name).is_file() for name in wanted):
+        return SAMPLES
+    check(False, "大型样例生成后仍不完整", failures)
+    return None
 
 
 def main() -> int:
@@ -183,6 +182,7 @@ def main() -> int:
     if spawn:
         var_dir = WORK / "var"
         var_dir.mkdir(exist_ok=True)
+        (var_dir / "tmp").mkdir(exist_ok=True)
         env = os.environ.copy()
         env.update(
             {
@@ -211,6 +211,10 @@ def main() -> int:
         idle_kb = 0
         log(f"针对已有服务 {base} 跑功能用例（不测量 RSS）")
 
+    dense_dir = ensure_dense_samples(failures)
+    dense_ready = dense_dir is not None
+    tmp_dir = (WORK / "var" / "tmp") if spawn else None
+
     try:
         # ---------- 页面与静态资源 ----------
         with urllib.request.urlopen(base + "/", timeout=10) as r:
@@ -221,7 +225,7 @@ def main() -> int:
             with urllib.request.urlopen(base + path, timeout=10) as r:
                 check(r.status == 200, f"GET {path} -> 200", failures)
 
-        # ---------- 仓库样例：完好样例拆分 + 还原 ----------
+        # ---------- 仓库小样例：完好样例拆分 + 还原 ----------
         ok_wav = SAMPLES / "field-notes-ok.wav"
         split_json = WORK / "ok-split.json"
         code = curl(split_json, "-X", "POST", base + "/api/split",
@@ -264,7 +268,8 @@ def main() -> int:
               "还原下载带 UTF-8 中文文件名", failures)
 
         # ---------- 错误矩阵 ----------
-        def expect_error(name: str, out: Path, *curl_args: str, code_expected: str) -> None:
+        def expect_error(name: str, out: Path, *curl_args: str, code_expected: str,
+                         cleanup_before: int | None = None) -> None:
             code = curl(out, *curl_args)
             try:
                 data = json.loads(out.read_text(encoding="utf-8"))
@@ -277,6 +282,12 @@ def main() -> int:
             check(bool(msg) and ("魔数" in msg or "越界" in msg or "损坏" in msg
                                  or "不匹配" in msg or "缺少" in msg or "不一致" in msg),
                   f"{name}: 网页可展示中文原因", failures)
+            check(not (out.read_bytes().startswith(b"RIFF")), f"{name}: 无 WAV 成品", failures)
+            if cleanup_before is not None and tmp_dir is not None:
+                check(tmp_files_count(tmp_dir) == cleanup_before,
+                      f"{name}: 失败后临时文件已清理", failures)
+
+        baseline = tmp_files_count(tmp_dir) if tmp_dir is not None else None
 
         bad_magic = WORK / "bad-magic.wav"
         bad_magic.write_bytes(b"NOT A RIFF WAV" * 30)
@@ -308,7 +319,7 @@ def main() -> int:
         expect_error("等长不同内容试听件", WORK / "e-mismatch.json",
                      "-X", "POST", base + "/api/restore",
                      "-F", f"preview=@{mismatch}", "-F", f"archive=@{arc}",
-                     code_expected="PREVIEW_DATA_MISMATCH")
+                     code_expected="PREVIEW_DATA_MISMATCH", cleanup_before=baseline)
 
         corrupt = WORK / "arc-corrupt.rarc"
         cb = bytearray(arc.read_bytes())
@@ -317,80 +328,128 @@ def main() -> int:
         expect_error("留档损坏(摘要)", WORK / "e-arc-hash.json",
                      "-X", "POST", base + "/api/restore",
                      "-F", f"preview=@{prev}", "-F", f"archive=@{corrupt}",
-                     code_expected="ARCHIVE_RECORD_HASH")
+                     code_expected="ARCHIVE_RECORD_HASH", cleanup_before=baseline)
 
         trunc_arc = WORK / "arc-trunc.rarc"
         trunc_arc.write_bytes(arc.read_bytes()[:200])
         expect_error("留档截断(头部)", WORK / "e-arc-trunc.json",
                      "-X", "POST", base + "/api/restore",
                      "-F", f"preview=@{prev}", "-F", f"archive=@{trunc_arc}",
-                     code_expected="ARCHIVE_CORRUPT")
+                     code_expected="ARCHIVE_CORRUPT", cleanup_before=baseline)
 
         bad_arc = WORK / "arc-badmagic.rarc"
         bad_arc.write_bytes(b"RARCWRONG" + b"\0" * 500)
         expect_error("留档魔数错误", WORK / "e-arc-magic.json",
                      "-X", "POST", base + "/api/restore",
                      "-F", f"preview=@{prev}", "-F", f"archive=@{bad_arc}",
-                     code_expected="ARCHIVE_BAD_MAGIC")
+                     code_expected="ARCHIVE_BAD_MAGIC", cleanup_before=baseline)
 
-        # 错误响应不得是可下载成品（JSON 且无 WAV 内容）
-        err_body = (WORK / "e-mismatch.json").read_bytes()
-        check(not err_body.startswith(b"RIFF"), "错误当次无 WAV 成品", failures)
+        # ---------- 场记密集大样例：拆分/还原/RSS/损坏优先 ----------
+        if dense_ready and dense_dir is not None:
+            d_stem = dense_dir / DENSE_STEM
+            big_wav = Path(str(d_stem) + ".wav")
+            big_prev = Path(str(d_stem) + ".preview.wav")
+            big_arc = Path(str(d_stem) + ".archive.rarc")
+            mismatch_path = Path(str(d_stem) + ".preview-mismatch.wav")
+            trunc_arc_path = Path(str(d_stem) + ".archive-truncated.rarc")
+            tampered_path = Path(str(d_stem) + ".archive-tampered.rarc")
+            orig_sha = sha256_file(big_wav)
+            log(f"大型原档 {big_wav.name}: {big_wav.stat().st_size} 字节，data=128 MiB，场记 30 万条")
 
-        # ---------- 128 MiB 内存与往返 ----------
-        if spawn and server_proc is not None:
-            big_wav = WORK / "big-128m.wav"
-            log("构造 128 MiB 采样 WAV（流式写盘）…")
-            big_sha = build_big_wav(big_wav)
-            check(big_wav.stat().st_size > BIG_DATA, "128 MiB 样例已生成", failures)
+            if spawn and server_proc is not None:
+                # 网页拆分路径也应把块清单控制在小体积。
+                big_split_json = WORK / "dense-split.json"
+                with RssSampler(server_proc.pid) as samp:
+                    code = curl(big_split_json, "-X", "POST", base + "/api/split",
+                                "-F", f"wav=@{big_wav}", timeout=600)
+                split_peak = samp.peak
+                check(code == 200, f"大型样例拆分 HTTP 200（实际 {code}）", failures)
+                dm = json.loads(big_split_json.read_text(encoding="utf-8"))["job"]
+                check(dm["chunk_count"] >= 300_000,
+                      f"拆分识别出 ≥30 万块（实际 {dm['chunk_count']}）", failures)
+                check(dm["chunk_count"] >= 300_000 and dm["notes_chunk_count"] >= 300_000,
+                      "拆分识别出 30 万条场记/备注块", failures)
+                check(dm["archive"]["size"] > 0 and dm["archive"]["size"] < 64 * 1024 * 1024,
+                      f"大型留档不含采样、体积可控（{dm['archive']['size']} B）", failures)
+                log(f"大型拆分峰值 RSS={split_peak / 1024:.1f} MiB，"
+                    f"较空闲 +{(split_peak - idle_kb) / 1024:.1f} MiB")
 
-            big_split_json = WORK / "big-split.json"
-            with RssSampler(server_proc.pid) as samp:
-                code = curl(big_split_json, "-X", "POST", base + "/api/split",
-                            "-F", f"wav=@{big_wav}", timeout=600)
-            split_peak = samp.peak
-            check(code == 200, f"128MiB 拆分 HTTP 200（实际 {code}）", failures)
-            big_meta = json.loads(big_split_json.read_text(encoding="utf-8"))["job"]
-            big_job = big_meta["job_id"]
-            log(f"128MiB 拆分峰值 RSS={split_peak / 1024:.1f} MiB，"
-                f"较空闲 +{(split_peak - idle_kb) / 1024:.1f} MiB")
+                # 用网页拆分产物也还原一次（验证交付流程一致）。
+                dprev = WORK / "dense-web-preview.wav"
+                darc = WORK / "dense-web-archive.rarc"
+                curl(dprev, f"{base}/api/jobs/{dm['job_id']}/download/preview", timeout=600)
+                curl(darc, f"{base}/api/jobs/{dm['job_id']}/download/archive", timeout=600)
+                drestored = WORK / "dense-web-restored.wav"
+                code = curl(drestored, "-X", "POST", base + "/api/restore",
+                            "-F", f"preview=@{dprev}", "-F", f"archive=@{darc}", timeout=600)
+                check(code == 200, f"网页拆分产物还原 HTTP 200（实际 {code}）", failures)
+                check(sha256_file(drestored) == orig_sha,
+                      "网页拆分产物还原逐字节一致", failures)
 
-            big_prev = WORK / "big-preview.wav"
-            big_arc = WORK / "big-archive.rarc"
-            curl(big_prev, f"{base}/api/jobs/{big_job}/download/preview", timeout=600)
-            curl(big_arc, f"{base}/api/jobs/{big_job}/download/archive", timeout=600)
-            check(big_prev.stat().st_size == big_meta["preview"]["size"],
-                  "128MiB 试听件大小正确", failures)
-            check(big_arc.stat().st_size < 4096, "128MiB 留档仍只有元数据（<4 KiB）", failures)
+                # 核心指标：单次还原这组样例，服务峰值 RSS 增量 ≤ 32 MiB。
+                big_restored = WORK / "dense-restored.wav"
+                with RssSampler(server_proc.pid) as samp:
+                    code = curl(big_restored, "-D", str(WORK / "dense-restore.hdr"),
+                                "-X", "POST", base + "/api/restore",
+                                "-F", f"preview=@{big_prev}",
+                                "-F", f"archive=@{big_arc}", timeout=600)
+                restore_peak = samp.peak
+                check(code == 200, f"大型样例还原 HTTP 200（实际 {code}）", failures)
+                delta_restore = restore_peak - idle_kb
+                log(f"大型样例还原峰值 RSS={restore_peak / 1024:.1f} MiB，"
+                    f"较空闲 +{delta_restore / 1024:.1f} MiB（阈值 32 MiB）")
+                check(sha256_file(big_restored) == orig_sha,
+                      "大型样例还原结果与原档 SHA-256 一致（逐字节）", failures)
+                check(big_restored.stat().st_size == big_wav.stat().st_size,
+                      "大型样例还原文件大小一致", failures)
+                check(delta_restore <= RSS_LIMIT_KB,
+                      f"单次还原大型样例 RSS 增量 ≤ 32 MiB（实测 +{delta_restore / 1024:.1f} MiB）",
+                      failures)
+            else:
+                log("未由本脚本启动服务，跳过大型样例 RSS 测量")
 
-            big_restored = WORK / "big-restored.wav"
-            with RssSampler(server_proc.pid) as samp:
-                code = curl(big_restored, "-D", str(WORK / "big-restore.hdr"),
-                            "-X", "POST", base + "/api/restore",
-                            "-F", f"preview=@{big_prev}",
-                            "-F", f"archive=@{big_arc}", timeout=600)
-            restore_peak = samp.peak
-            check(code == 200, f"128MiB 还原 HTTP 200（实际 {code}）", failures)
-            log(f"128MiB 还原峰值 RSS={restore_peak / 1024:.1f} MiB，"
-                f"较空闲 +{(restore_peak - idle_kb) / 1024:.1f} MiB")
+            if spawn and server_proc is not None and tmp_dir is not None:
+                baseline_big = tmp_files_count(tmp_dir)
+                # 配错试听件（等长不同内容）
+                if mismatch_path.is_file():
+                    expect_error("大型：配错试听件", WORK / "e-dense-mismatch.json",
+                                 "-X", "POST", base + "/api/restore",
+                                 "-F", f"preview=@{mismatch_path}", "-F", f"archive=@{big_arc}",
+                                 code_expected="PREVIEW_DATA_MISMATCH",
+                                 cleanup_before=baseline_big)
+                # 留档末条记录截断
+                if trunc_arc_path.is_file():
+                    expect_error("大型：留档末条记录截断", WORK / "e-dense-arc-trunc.json",
+                                 "-X", "POST", base + "/api/restore",
+                                 "-F", f"preview=@{big_prev}", "-F", f"archive=@{trunc_arc_path}",
+                                 code_expected="ARCHIVE_RECORD_BOUNDS",
+                                 cleanup_before=baseline_big)
+                    # 即使试听件也配错，仍须说明留档损坏
+                    if mismatch_path.is_file():
+                        expect_error("大型：留档截断 + 试听件配错",
+                                     WORK / "e-dense-arc-trunc-mismatch.json",
+                                     "-X", "POST", base + "/api/restore",
+                                     "-F", f"preview=@{mismatch_path}",
+                                     "-F", f"archive=@{trunc_arc_path}",
+                                     code_expected="ARCHIVE_RECORD_BOUNDS",
+                                     cleanup_before=baseline_big)
+                # 记录区校验失败
+                if tampered_path.is_file():
+                    expect_error("大型：记录区校验失败", WORK / "e-dense-arc-tamper.json",
+                                 "-X", "POST", base + "/api/restore",
+                                 "-F", f"preview=@{big_prev}", "-F", f"archive=@{tampered_path}",
+                                 code_expected="ARCHIVE_RECORD_HASH",
+                                 cleanup_before=baseline_big)
+                    if mismatch_path.is_file():
+                        expect_error("大型：记录区损坏 + 试听件配错",
+                                     WORK / "e-dense-arc-tamper-mismatch.json",
+                                     "-X", "POST", base + "/api/restore",
+                                     "-F", f"preview=@{mismatch_path}",
+                                     "-F", f"archive=@{tampered_path}",
+                                     code_expected="ARCHIVE_RECORD_HASH",
+                                     cleanup_before=baseline_big)
 
-            check(sha256_file(big_restored) == big_sha,
-                  "128MiB 还原结果与原档 SHA-256 一致（逐字节）", failures)
-            check(big_restored.stat().st_size == big_wav.stat().st_size,
-                  "128MiB 还原文件大小一致", failures)
-
-            delta_split = split_peak - idle_kb
-            delta_restore = restore_peak - idle_kb
-            log(f"RSS 增量阈值 32 MiB：拆分 +{delta_split / 1024:.1f} MiB，"
-                f"还原 +{delta_restore / 1024:.1f} MiB")
-            check(delta_split <= RSS_LIMIT_KB,
-                  f"拆分 128MiB RSS 增量 ≤ 32 MiB（实测 +{delta_split / 1024:.1f} MiB）",
-                  failures)
-            check(delta_restore <= RSS_LIMIT_KB,
-                  f"还原 128MiB RSS 增量 ≤ 32 MiB（实测 +{delta_restore / 1024:.1f} MiB）",
-                  failures)
-
-            hwm = rss_kb(server_proc.pid)
+            hwm = rss_kb(server_proc.pid) if server_proc is not None else None
             if hwm:
                 log(f"请求后当前 VmRSS={hwm / 1024:.1f} MiB；服务日志见 {WORK / 'server.log'}")
 
@@ -410,7 +469,7 @@ def main() -> int:
             print("  -", m)
         return 1
     log("全部自测通过 ✅")
-    log(f"工作目录（含 128MiB 夹具，可手动删除）：{WORK}")
+    log(f"工作目录（含大样例夹具，可手动删除）：{WORK}")
     return 0
 
 

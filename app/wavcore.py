@@ -11,17 +11,20 @@
      保存“块清单”：fmt/data 为引用记录（还原时从试听件取字节），
      其余块（场记、设备备注等）连同块头逐字节保存，尾部杂散字节也保存。
 
-2. ``restore_files`` 读回试听 WAV 与留档容器，先做结构与摘要校验
-   （魔数、块越界、记录区摘要、fmt/data 原始块 SHA-256），再按原顺序重组，
-   最后用整档 SHA-256 确认与原档逐字节相同。
+2. ``restore_files`` 读回试听 WAV 与留档容器，**先完整校验留档**（魔数、
+   记录边界、记录区摘要），再校验试听 WAV 结构及其 fmt/data 原始块 SHA-256，
+   随后按原顺序流式重组，最后用整档 SHA-256 确认与原档逐字节相同。
+   留档损坏的提示优先于试听件配错。
 
-内存约束：所有文件复制/哈希都以 :data:`BLOCK` 小块进行，128 MiB 采样
-不会被整体读入进程内存。
+内存约束：所有文件复制/哈希都以 :data:`BLOCK` 小块进行；WAV 块清单与留档
+记录表都不整体驻留内存（块对象/记录按需流式产出），因此 30 万条逐条场记
+加 128 MiB 采样时，进程内存也不会随块数或采样大小线性增长。
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -32,7 +35,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 # ---------------------------------------------------------------- 常量
 
@@ -80,6 +83,9 @@ RECORD_HEADER_SIZE = RECORD_HEADER.size  # 6
 BLOCK = 256 * 1024
 
 MAX_NAME_BYTES = 128
+
+#: 拆分元信息里最多展示的块条目数（留档本身仍保存全部块）。
+CHUNK_LIST_LIMIT = 1000
 
 
 class WavError(Exception):
@@ -164,6 +170,7 @@ class Chunk:
     raw_len: int          # 整条原始块长度 = 8 + size + pad
     raw_sha: bytes        # 整条原始块（含块头与填充）的 SHA-256
     payload_offset: int
+    fmt_prefix: bytes = b""  # fmt 块载荷前 40 字节（解析 PCM 参数用）
 
 
 @dataclass
@@ -172,22 +179,140 @@ class WavInfo:
     file_size: int
     riff_size: int
     riff_end: int
-    chunks: list[Chunk]
     full_sha: bytes
     trailing_len: int
     fmt: Optional[Chunk] = None
     data: Optional[Chunk] = None
     fmt_params: dict = None  # type: ignore[assignment]
+    # 一个 WAV 可能有数十万个小块（逐条场记）。块清单不常驻内存，只有访问
+    # ``chunks()`` 时才按需再扫描一遍文件。
+    chunk_count_value: int = 0
+    _chunk_iter: Optional[Callable[[], Iterator[Chunk]]] = None
+    _chunks: Optional[list[Chunk]] = None
 
     def __post_init__(self) -> None:
         if self.fmt_params is None:
             self.fmt_params = {}
 
+    def iter_chunks(self) -> Iterator[Chunk]:
+        """按需再扫描文件，逐块产出（不建立清单）。"""
+        if self._chunks is not None:
+            return iter(self._chunks)
+        if self._chunk_iter is not None:
+            return self._chunk_iter()
+        return iter(())
+
+    def chunks(self) -> list[Chunk]:
+        """按需生成完整块清单（仅调试/测试等小文件场合使用）。"""
+        if self._chunks is None:
+            if self._chunk_iter is not None:
+                self._chunks = list(self._chunk_iter())
+                self._chunk_iter = None
+            else:
+                self._chunks = []
+        return self._chunks
+
+    @property
+    def chunk_count(self) -> int:
+        return self.chunk_count_value
+
+
+def iter_wav_chunks(
+    path: str | os.PathLike,
+    riff_end: int,
+    hasher: Optional["hashlib._Hash"] = None,
+    fp: Optional[BinaryIO] = None,
+) -> Iterator[Chunk]:
+    """顺序产出 RIFF 信封内的块，并在需要时把全部原始字节喂给 hasher。
+
+    只保留“当前一块”的对象；因此无论原档里有十几万个逐条场记小块，
+    块清单都不会整体驻留内存。``analyze_wav`` 与需要再次遍历块的调用方
+    （如留档记录区校验、还原重组）都按需使用本迭代器。
+    """
+    f = fp
+    owns = f is None
+    if owns:
+        f = open(path, "rb")
+    try:
+        f.seek(12)
+        offset = 12
+        index = 0
+        while offset < riff_end:
+            index += 1
+            hdr = _read_exact(
+                f, 8, "CHUNK_OUT_OF_BOUNDS",
+                f"块越界：读取第 {index} 个块的 8 字节块头时文件已结束"
+                f"（RIFF 范围结束于偏移 {riff_end}），文件已截断。",
+            )
+            if hasher is not None:
+                hasher.update(hdr)
+
+            cid = hdr[:4]
+            size = struct.unpack_from("<I", hdr, 4)[0]
+            pad = size & 1
+            raw_len = 8 + size + pad
+            end = offset + raw_len
+            if end > riff_end:
+                label = cid.decode("latin-1", "replace").strip() or "(不可见)"
+                raise WavError(
+                    "CHUNK_OUT_OF_BOUNDS",
+                    f"块越界：第 {index} 个块 “{label}” 声明载荷 {size} 字节，"
+                    f"加上块头与填充后结束于偏移 {end}，超出 RIFF 范围（结束于 {riff_end}）。"
+                    "该块长度字段损坏或录音被截断，本次无法处理。",
+                )
+
+            h_raw = hashlib.sha256()
+            h_raw.update(hdr)
+
+            fmt_prefix = b""
+            remaining = size
+            while remaining > 0:
+                buf = f.read(min(BLOCK, remaining))
+                if not buf:
+                    raise WavError(
+                        "CHUNK_OUT_OF_BOUNDS",
+                        f"块越界：块 “{cid.decode('latin-1', 'replace')}” 的载荷读取中途遇到文件结束，"
+                        "文件已截断。",
+                    )
+                if hasher is not None:
+                    hasher.update(buf)
+                h_raw.update(buf)
+                if cid == FMT_ID and len(fmt_prefix) < 40:
+                    fmt_prefix += buf[: 40 - len(fmt_prefix)]
+                remaining -= len(buf)
+
+            if pad:
+                pad_byte = _read_exact(
+                    f, 1, "CHUNK_OUT_OF_BOUNDS",
+                    f"块越界：块 “{cid.decode('latin-1', 'replace')}” 的奇数字节填充缺失。",
+                )
+                if hasher is not None:
+                    hasher.update(pad_byte)
+                h_raw.update(pad_byte)
+
+            yield Chunk(
+                index=index,
+                cid=cid,
+                offset=offset,
+                size=size,
+                pad=pad,
+                raw_len=raw_len,
+                raw_sha=h_raw.digest(),
+                payload_offset=offset + 8,
+                fmt_prefix=fmt_prefix,
+            )
+            offset = end
+    finally:
+        if owns:
+            f.close()
+
 
 def analyze_wav(path: str | os.PathLike) -> WavInfo:
     """单遍顺序扫描 WAV，校验魔数与块边界并计算各摘要。
 
-    不把任何块整体读入内存；fmt 参数从 fmt 块前 40 字节中解出。
+    不把任何块整体读入内存，也不累积块清单（数十万个小块时尤其重要）；
+    fmt 参数从 fmt 块前 40 字节中解出。块清单只在访问 ``info.chunks()``
+    时按需再扫描一次。
     """
     path = os.fspath(path)
     try:
@@ -196,10 +321,10 @@ def analyze_wav(path: str | os.PathLike) -> WavInfo:
         raise WavError("FILE_UNREADABLE", f"无法读取上传的录音文件：{exc}") from exc
 
     h_full = hashlib.sha256()
-    chunks: list[Chunk] = []
     fmt_chunk: Optional[Chunk] = None
     data_chunk: Optional[Chunk] = None
     fmt_params: dict = {}
+    chunk_count = 0
 
     with open(path, "rb") as f:
         head = _read_exact(
@@ -230,101 +355,17 @@ def analyze_wav(path: str | os.PathLike) -> WavInfo:
                 "本次无法拆分。",
             )
 
-        offset = 12
-        index = 0
-        while offset < riff_end:
-            index += 1
-            hdr = _read_exact(
-                f, 8, "CHUNK_OUT_OF_BOUNDS",
-                f"块越界：读取第 {index} 个块的 8 字节块头时文件已结束"
-                f"（RIFF 范围结束于偏移 {riff_end}），文件已截断。",
-            )
-            h_full.update(hdr)
-
-            cid = hdr[:4]
-            size = struct.unpack_from("<I", hdr, 4)[0]
-            pad = size & 1
-            raw_len = 8 + size + pad
-            end = offset + raw_len
-            if end > riff_end:
-                label = cid.decode("latin-1", "replace").strip() or "(不可见)"
-                raise WavError(
-                    "CHUNK_OUT_OF_BOUNDS",
-                    f"块越界：第 {index} 个块 “{label}” 声明载荷 {size} 字节，"
-                    f"加上块头与填充后结束于偏移 {end}，超出 RIFF 范围（结束于 {riff_end}）。"
-                    "该块长度字段损坏或录音被截断，本次无法处理。",
-                )
-
-            h_raw = hashlib.sha256()
-            h_raw.update(hdr)
-
-            fmt_prefix = b""
-            remaining = size
-            while remaining > 0:
-                buf = f.read(min(BLOCK, remaining))
-                if not buf:
-                    raise WavError(
-                        "CHUNK_OUT_OF_BOUNDS",
-                        f"块越界：块 “{cid.decode('latin-1', 'replace')}” 的载荷读取中途遇到文件结束，"
-                        "文件已截断。",
-                    )
-                h_full.update(buf)
-                h_raw.update(buf)
-                if cid == FMT_ID and len(fmt_prefix) < 40:
-                    fmt_prefix += buf[: 40 - len(fmt_prefix)]
-                remaining -= len(buf)
-
-            if pad:
-                pad_byte = _read_exact(
-                    f, 1, "CHUNK_OUT_OF_BOUNDS",
-                    f"块越界：块 “{cid.decode('latin-1', 'replace')}” 的奇数字节填充缺失。",
-                )
-                h_full.update(pad_byte)
-                h_raw.update(pad_byte)
-
-            if cid == FMT_ID:
-                if size < 16:
-                    raise WavError(
-                        "BAD_FMT",
-                        f"fmt 块长度只有 {size} 字节，少于 16 字节 PCM 基础参数，无法识别录音格式。",
-                    )
-                (
-                    audio_format,
-                    channels,
-                    sample_rate,
-                    byte_rate,
-                    block_align,
-                    bits_per_sample,
-                ) = struct.unpack_from("<HHIIHH", fmt_prefix, 0)
-                fmt_params = {
-                    "audio_format": audio_format,
-                    "channels": channels,
-                    "sample_rate": sample_rate,
-                    "byte_rate": byte_rate,
-                    "block_align": block_align,
-                    "bits_per_sample": bits_per_sample,
-                }
-
-            chunk = Chunk(
-                index=index,
-                cid=cid,
-                offset=offset,
-                size=size,
-                pad=pad,
-                raw_len=raw_len,
-                raw_sha=h_raw.digest(),
-                payload_offset=offset + 8,
-            )
-            chunks.append(chunk)
-
-            if cid == FMT_ID:
+        # 第一遍：复用已打开的句柄顺序扫描并计算 fmt/data 与整档摘要。
+        for chunk in iter_wav_chunks(path, riff_end, h_full, fp=f):
+            chunk_count = chunk.index
+            if chunk.cid == FMT_ID:
                 if fmt_chunk is not None:
                     raise WavError(
                         "MULTIPLE_FMT",
                         "发现多个 fmt 块：本流程要求 fmt 块恰好一块，请整理录音后再提交。",
                     )
                 fmt_chunk = chunk
-            elif cid == DATA_ID:
+            elif chunk.cid == DATA_ID:
                 if data_chunk is not None:
                     raise WavError(
                         "MULTIPLE_DATA",
@@ -332,7 +373,29 @@ def analyze_wav(path: str | os.PathLike) -> WavInfo:
                     )
                 data_chunk = chunk
 
-            offset = end
+        if fmt_chunk is not None:
+            size = fmt_chunk.size
+            if size < 16:
+                raise WavError(
+                    "BAD_FMT",
+                    f"fmt 块长度只有 {size} 字节，少于 16 字节 PCM 基础参数，无法识别录音格式。",
+                )
+            (
+                audio_format,
+                channels,
+                sample_rate,
+                byte_rate,
+                block_align,
+                bits_per_sample,
+            ) = struct.unpack_from("<HHIIHH", fmt_chunk.fmt_prefix, 0)
+            fmt_params = {
+                "audio_format": audio_format,
+                "channels": channels,
+                "sample_rate": sample_rate,
+                "byte_rate": byte_rate,
+                "block_align": block_align,
+                "bits_per_sample": bits_per_sample,
+            }
 
         # RIFF 信封之后若有尾部杂散字节，也计入整档摘要并作为 TRAILER 记录保存，
         # 以保证重组结果与原档逐字节一致。
@@ -351,7 +414,9 @@ def analyze_wav(path: str | os.PathLike) -> WavInfo:
         file_size=file_size,
         riff_size=riff_size,
         riff_end=riff_end,
-        chunks=chunks,
+        _chunk_iter=lambda: iter_wav_chunks(path, riff_end),
+        _chunks=None,
+        chunk_count_value=chunk_count,
         full_sha=h_full.digest(),
         trailing_len=trailing_len,
         fmt=fmt_chunk,
@@ -464,30 +529,30 @@ def split_wav(
         name_field = original_filename.encode("utf-8")[:MAX_NAME_BYTES].ljust(
             MAX_NAME_BYTES, b"\0"
         )
-        record_count = len(info.chunks) + (1 if info.trailing_len else 0)
+        record_count = info.chunk_count + (1 if info.trailing_len else 0)
         body_hash = hashlib.sha256()
 
-        with open(archive_path, "wb") as a:
+        with open(archive_path, "wb") as a, open(src_path, "rb") as s:
             a.write(b"\0" * HEADER_SIZE)  # 头部最后回填
-            with open(src_path, "rb") as s:
-                for ch in info.chunks:
-                    if ch.cid == FMT_ID:
-                        _write_ref_record(a, body_hash, KIND_FMT_REF)
-                    elif ch.cid == DATA_ID:
-                        _write_ref_record(a, body_hash, KIND_DATA_REF)
-                    else:
-                        _write_raw_record(
-                            a, body_hash, KIND_RAW_CHUNK, s, ch.offset, ch.raw_len
-                        )
-                if info.trailing_len:
+            # 逐块流式写记录；不依赖内存中的块清单，10 万级小场记也不会占内存。
+            for ch in iter_wav_chunks(src_path, info.riff_end):
+                if ch.cid == FMT_ID:
+                    _write_ref_record(a, body_hash, KIND_FMT_REF)
+                elif ch.cid == DATA_ID:
+                    _write_ref_record(a, body_hash, KIND_DATA_REF)
+                else:
                     _write_raw_record(
-                        a,
-                        body_hash,
-                        KIND_TRAILER,
-                        s,
-                        info.riff_end,
-                        info.trailing_len,
+                        a, body_hash, KIND_RAW_CHUNK, s, ch.offset, ch.raw_len
                     )
+            if info.trailing_len:
+                _write_raw_record(
+                    a,
+                    body_hash,
+                    KIND_TRAILER,
+                    s,
+                    info.riff_end,
+                    info.trailing_len,
+                )
 
             header = struct.pack(
                 HEADER_FORMAT,
@@ -518,6 +583,23 @@ def split_wav(
         duration = (
             data.size / params["byte_rate"] if params.get("byte_rate") else None
         )
+        # 元信息中的块清单只用于网页展示：大档案（尤其是 10 万级逐条场记）
+        # 不可能把全部块塞进 JSON；这里最多保留 CHUNK_LIST_LIMIT 条，其余以
+        # 计数说明。留档文件本身始终按原顺序完整保存所有块。
+        chunk_items = [
+            {
+                "index": ch.index,
+                "id": ch.cid.decode("latin-1", "replace"),
+                "size": ch.size,
+                "raw_length": ch.raw_len,
+                "role": _chunk_role(ch.cid),
+                "is_notes": ch.cid not in (FMT_ID, DATA_ID),
+            }
+            for ch in itertools.islice(info.iter_chunks(), CHUNK_LIST_LIMIT)
+        ]
+        notes_chunk_count = info.chunk_count - int(fmt is not None) - int(
+            data is not None
+        )
         meta = {
             "job_id": job_id,
             "created_at": time.time(),
@@ -545,20 +627,10 @@ def split_wav(
             "duration_seconds": round(duration, 3) if duration is not None else None,
             "data_size": data.size,
             "trailing_bytes": info.trailing_len,
-            "chunks": [
-                {
-                    "index": ch.index,
-                    "id": ch.cid.decode("latin-1", "replace"),
-                    "size": ch.size,
-                    "raw_length": ch.raw_len,
-                    "role": _chunk_role(ch.cid),
-                    "is_notes": ch.cid not in (FMT_ID, DATA_ID),
-                }
-                for ch in info.chunks
-            ],
-            "notes_chunk_count": sum(
-                1 for ch in info.chunks if ch.cid not in (FMT_ID, DATA_ID)
-            ),
+            "chunk_count": info.chunk_count,
+            "chunks_truncated": info.chunk_count > len(chunk_items),
+            "chunks": chunk_items,
+            "notes_chunk_count": notes_chunk_count,
         }
         (job_dir / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -579,6 +651,7 @@ class ArchiveRecord:
     kind: int
     blob_offset: Optional[int]  # RAW/TRAILER 记录内容在留档文件中的绝对偏移
     blob_len: int
+    number: int = 0             # 第几条记录（1 起，便于错误定位）
 
 
 def _unpack_header(raw: bytes) -> dict:
@@ -615,12 +688,16 @@ def read_archive_header(archive_path: str | os.PathLike) -> dict:
     return hdr
 
 
-def validate_archive_records(
+def iter_archive_records(
     archive_path: str | os.PathLike, hdr: dict
-) -> list[ArchiveRecord]:
-    """顺序校验记录边界并重算记录区 SHA-256。"""
+) -> Iterator[ArchiveRecord]:
+    """顺序校验记录边界并重算记录区 SHA-256，逐条产出记录。
+
+    记录逐条产出（调用方可立即消费），因此留档里有十几万条小场记时也不需要
+    把整张记录表留在内存里。整段记录区在产出结束后统一做两项核对：
+    记录数与头部一致、记录区 SHA-256 与头部一致。
+    """
     arc_size = os.path.getsize(archive_path)
-    records: list[ArchiveRecord] = []
     body_hash = hashlib.sha256()
     pos = HEADER_SIZE
     count = 0
@@ -656,7 +733,7 @@ def validate_archive_records(
                         "ARCHIVE_CORRUPT",
                         f"留档文件损坏：第 {count} 条引用记录不应携带内容（声明 {blob_len} 字节）。",
                     )
-                records.append(ArchiveRecord(kind, None, 0))
+                yield ArchiveRecord(kind, None, 0, count)
                 continue
 
             if blob_len == 0:
@@ -671,7 +748,7 @@ def validate_archive_records(
                     f"{pos + blob_len}，超出留档文件边界（文件大小 {arc_size}）；留档已截断。",
                 )
             _drain(f, blob_len, body_hash)
-            records.append(ArchiveRecord(kind, pos, blob_len))
+            yield ArchiveRecord(kind, pos, blob_len, count)
             pos += blob_len
 
     if count != hdr["record_count"]:
@@ -685,7 +762,20 @@ def validate_archive_records(
             "留档文件损坏：记录区 SHA-256 校验不通过，内容可能被截断、篡改或在传输中损坏；"
             "本次无法还原，也不会提供下载。",
         )
-    return records
+
+
+def validate_archive_records(
+    archive_path: str | os.PathLike, hdr: dict
+) -> list[ArchiveRecord]:
+    """校验并返回完整记录表（仅适合小留档的调试/测试用途）。"""
+    return list(iter_archive_records(archive_path, hdr))
+
+
+def _copy_ref_block(
+    p: BinaryIO, o: BinaryIO, chunk: Chunk, out_hash: "hashlib._Hash"
+) -> None:
+    p.seek(chunk.offset)
+    _copy_through(p, o, chunk.raw_len, out_hash)
 
 
 def restore_files(
@@ -697,9 +787,18 @@ def restore_files(
 
     成功返回 ``(输出路径, 下载文件名主干, 校验信息)``；调用方负责发送并删除输出文件。
     任何校验失败都抛 :class:`WavError`，且不会留下成品文件。
+
+    两条关键约束：
+    - 记录表不整体驻留内存：记录区边校验边按序重组，支持 10 万级逐条场记；
+    - 记录区校验若失败，绝不产生任何可下载成品（临时文件会被删除）。
     """
     hdr = read_archive_header(archive_path)
-    records = validate_archive_records(archive_path, hdr)
+
+    # 先完整校验留档（魔数/版本/记录边界/记录区摘要），再检查试听件。
+    # 这样即使试听件同时配错，网页也会先明确提示“留档损坏”，而不是被
+    # 试听件错误掩盖；整段校验是流式的，不保留记录表。
+    for _ in iter_archive_records(archive_path, hdr):
+        pass
 
     preview = analyze_wav(preview_path)
     if preview.fmt is None or preview.data is None:
@@ -741,6 +840,8 @@ def restore_files(
     os.close(fd)
 
     out_hash = hashlib.sha256()
+    record_count = 0
+    fmt_refs = data_refs = 0
     try:
         with open(preview_path, "rb") as p, open(archive_path, "rb") as a, open(
             out_path, "wb"
@@ -749,17 +850,27 @@ def restore_files(
             o.write(riff_header)
             out_hash.update(riff_header)
 
-            for rec in records:
+            # 记录区与重组同时进行：校验不通过时迭代器在此处抛错，
+            # 半成品会落入下面的清理分支，绝不会被发送。
+            for rec in iter_archive_records(archive_path, hdr):
+                record_count = rec.number
                 if rec.kind == KIND_FMT_REF:
-                    p.seek(preview.fmt.offset)
-                    _copy_through(p, o, preview.fmt.raw_len, out_hash)
+                    fmt_refs += 1
+                    _copy_ref_block(p, o, preview.fmt, out_hash)
                 elif rec.kind == KIND_DATA_REF:
-                    p.seek(preview.data.offset)
-                    _copy_through(p, o, preview.data.raw_len, out_hash)
+                    data_refs += 1
+                    _copy_ref_block(p, o, preview.data, out_hash)
                 else:
                     assert rec.blob_offset is not None
                     a.seek(rec.blob_offset)
                     _copy_through(a, o, rec.blob_len, out_hash)
+
+        if fmt_refs != 1 or data_refs != 1:
+            raise WavError(
+                "ARCHIVE_CORRUPT",
+                f"留档文件损坏：fmt/data 引用记录应各恰好一条，实际为 "
+                f"fmt={fmt_refs}、data={data_refs}。",
+            )
 
         actual_size = os.path.getsize(out_path)
         if (
@@ -788,7 +899,7 @@ def restore_files(
     info = {
         "size": actual_size,
         "sha256": out_hash.hexdigest(),
-        "record_count": len(records),
+        "record_count": record_count,
         "original_name": hdr.get("original_name", ""),
     }
     return out_path, stem, info

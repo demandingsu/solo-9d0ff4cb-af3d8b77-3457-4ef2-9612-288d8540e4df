@@ -17,10 +17,12 @@
 
 还原：
   POST /api/restore              multipart 字段 preview=<试听WAV> & archive=<留档>
-                                 成功直接流式返回还原 WAV；失败返回 4xx JSON 原因。
+                                 先完整校验留档（损坏提示优先于试听件配错），
+                                 全部校验通过后直接流式返回还原 WAV；
+                                 失败返回 4xx JSON 原因，并清理当次临时成品。
 
 所有上传分段都直接落盘到 var/tmp，处理过程按小块流式读写，
-128 MiB 采样场景下服务进程 RSS 增量保持在很低水平。
+128 MiB 采样 / 30 万条短场记场景下服务进程 RSS 增量保持在很低水平。
 """
 
 from __future__ import annotations
@@ -745,6 +747,9 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                     "ARCHIVE_MISSING",
                     "缺少留档文件：请同时选择拆分下载的“场记留档（.rarc，不含采样数据）”。",
                 )
+            # 先完成全部校验并写出临时成品；restore_files 在任何校验失败时
+            # 自行删除临时文件，抛出的 WavError 只会得到 4xx JSON，绝不会
+            # 发送 WAV 内容。记录区 / 整档摘要不通过时同样没有下载。
             out_path, stem, info = wavcore.restore_files(
                 preview["path"], archive["path"], TMP_DIR
             )

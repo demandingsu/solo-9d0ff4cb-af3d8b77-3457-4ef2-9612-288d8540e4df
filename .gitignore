@@ -5,3 +5,6 @@ __pycache__/
 tests/tmp/
 *.log
 .pytest_cache/
+# 本机生成的大型样例（30 万条场记 + 128 MiB 采样）
+samples/dense-notes-*.wav
+samples/dense-notes-*.rarc

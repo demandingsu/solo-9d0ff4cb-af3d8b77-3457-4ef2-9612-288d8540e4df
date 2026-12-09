@@ -6,3 +6,5 @@ var/
 tests/tmp/
 *.log
 .DS_Store
+samples/dense-notes-*.wav
+samples/dense-notes-*.rarc
